@@ -1828,12 +1828,18 @@
         stop.disabled = false;
         stop.textContent = "Stop";
       }
+      const edit = document.getElementById("rounds-edit-btn");
+      if (edit) edit.disabled = false;
     }
   }
 
   document.getElementById("rounds-start-btn")?.addEventListener("click", () => {
     const rounds = parseInt(document.getElementById("rounds-count").value, 10);
     loopAction("/api/loop/start", { rounds });
+  });
+  document.getElementById("rounds-edit-btn")?.addEventListener("click", (ev) => {
+    ev.target.disabled = true;
+    loopAction("/api/loop/start", { rounds: 1, resume: "edit" });
   });
   document.getElementById("rounds-stop-btn")?.addEventListener("click", (ev) => {
     ev.target.disabled = true;

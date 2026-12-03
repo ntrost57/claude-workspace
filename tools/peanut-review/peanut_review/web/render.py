@@ -1466,6 +1466,8 @@ def _render_rounds_panel(base_url: str, session_id: str, loop: dict | None,
         failed = record.get("failed_reviewers") or []
         if failed:
             detail += f" · failed: {', '.join(failed)}"
+        if record.get("editor_reruns"):
+            detail += f" · Editor reruns: {int(record['editor_reruns'])}"
         if record.get("head_after"):
             short = html.escape(record["head_after"][:10])
             current = ' aria-current="page"' if active_round == number else ""
@@ -1496,6 +1498,13 @@ def _render_rounds_panel(base_url: str, session_id: str, loop: dict | None,
         '<label class="rounds-start">Rounds <input id="rounds-count" type="number" min="1" '
         'max="10" value="3"></label> <button id="rounds-start-btn" type="button">Run</button>'
     )
+    if not running and loop and "editor_resume_blocker" in loop:
+        blocker = loop["editor_resume_blocker"]
+        if blocker is None:
+            controls += (' <button id="rounds-edit-btn" type="button" title="Run the Editor again on '
+                         'the last round\'s open findings, without new reviews">Rerun Editor</button>')
+        else:
+            summary += f'<p class="sub">Editor rerun unavailable: {html.escape(blocker)}</p>'
     return (
         '<div class="rounds-panel" id="rounds-panel">'
         '<h3>Automatic rounds</h3>'

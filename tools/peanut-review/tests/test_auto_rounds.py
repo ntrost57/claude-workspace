@@ -281,14 +281,17 @@ def test_session_page_shows_rounds_and_each_round_diff(session_dir: Path, repo: 
 
 def test_loop_endpoints_need_the_token(session_dir: Path, monkeypatch):
     started = []
-    monkeypatch.setattr(auto_rounds, "spawn_driver", lambda sd, n: started.append(n) or 4242)
+    monkeypatch.setattr(auto_rounds, "spawn_driver",
+                        lambda sd, n, resume_edit=False: started.append((n, resume_edit)) or 4242)
     srv, base, token = _serve([session_dir.parent])
     try:
         assert _request(f"{base}/local-1/api/loop/start", {"rounds": 2})[0] == 403
         assert _request(f"{base}/local-1/api/loop/start", {"rounds": 0}, token)[0] == 409
         assert _request(f"{base}/local-1/api/loop/start", {"rounds": "2"}, token)[0] == 409
+        assert _request(f"{base}/local-1/api/loop/start", {"rounds": 1, "resume": "all"}, token)[0] == 400
         assert _request(f"{base}/local-1/api/loop/start", {"rounds": 2}, token)[0] == 202
-        assert started == [2]
+        assert _request(f"{base}/local-1/api/loop/start", {"rounds": 1, "resume": "edit"}, token)[0] == 202
+        assert started == [(2, False), (1, True)]
         assert _request(f"{base}/local-1/api/loop/stop", {}, token)[0] == 409
     finally:
         srv.shutdown()
@@ -449,5 +452,87 @@ def test_round_view_folds_use_the_round_diff(session_dir: Path, fake: FakeAgents
         code, raw = _request(f"{base}/local-1/api/diff/fold?file=src/a.py&start=0&end=5&round=1")
         assert code == 200, raw
         assert _request(f"{base}/local-1/api/diff/fold?file=src/a.py&start=0&end=5&round=9")[0] == 404
+    finally:
+        srv.shutdown()
+
+
+def _fail_first_editor_run(fake: FakeAgents, monkeypatch, *, partial_edit: bool = False) -> None:
+    session_dir = fake.session_dir
+    original = fake.rerun
+    failed = []
+
+    def rerun(sdir, **kwargs):
+        if kwargs.get("workspace_override") and not failed:
+            failed.append(True)
+            fake.calls.append(("Editor", kwargs["workspace_override"]))
+            if partial_edit:
+                (Path(kwargs["workspace_override"]) / "src" / "a.py").write_text("x = 2.5\n")
+            (sdir / "tmp" / "Editor" / "round-summary.md").write_text("half done\n")
+            return []
+        return original(sdir, **kwargs)
+
+    calls = iter([[], [], ["Editor"]])
+    monkeypatch.setattr(auto_rounds.launch, "rerun_agents", rerun)
+    monkeypatch.setattr(auto_rounds, "_wait", lambda *a, **k: next(calls, []))
+    with pytest.raises(RuntimeError, match="Editor failed"):
+        auto_rounds.run(session_dir, 3)
+    assert auto_rounds.read_loop(session_dir)["rounds"][-1]["status"] == "editing"
+
+
+def test_editor_rerun_resumes_the_round_its_reviewers_finished(session_dir: Path, repo: Path,
+                                                               fake: FakeAgents, monkeypatch):
+    head0 = _git(repo, "rev-parse", "HEAD")
+    _fail_first_editor_run(fake, monkeypatch)
+    assert auto_rounds.edit_resume_blocker(session_dir) is None
+    fake.calls.clear()
+
+    state = auto_rounds.run(session_dir, 2, resume_edit=True)
+    assert [c[0] for c in fake.calls] == ["Editor", "Ada", "Curator"]
+    assert state["status"] == "converged"
+    assert [(r["number"], r["status"]) for r in state["rounds"]] == [(1, "committed"), (2, "converged")]
+    first = state["rounds"][0]
+    assert first["head_before"] == head0 and first["editor_reruns"] == 1
+    message = _git(repo, "log", "-1", "--format=%B")
+    assert message.startswith("Address peanut-review round 1 findings")
+    assert "c1: fixed - use 3" in message and "half done" not in message
+    assert auto_rounds.round_range(session_dir, 1) == (head0, first["head_after"])
+    assert "did not stop during its Editor step" in auto_rounds.edit_resume_blocker(session_dir)
+
+
+def test_editor_rerun_is_refused_unless_the_round_can_continue(session_dir: Path, repo: Path,
+                                                              fake: FakeAgents, monkeypatch):
+    assert "no automatic rounds" in auto_rounds.edit_resume_blocker(session_dir)
+    _fail_first_editor_run(fake, monkeypatch, partial_edit=True)
+    editor = session_dir / auto_rounds.EDITOR_WORKTREE
+    assert "uncommitted edits" in auto_rounds.edit_resume_blocker(session_dir)
+    with pytest.raises(ValueError, match="cannot rerun the Editor: .*uncommitted edits"):
+        auto_rounds.run(session_dir, 1, resume_edit=True)
+    with pytest.raises(ValueError, match="uncommitted edits"):
+        auto_rounds.spawn_driver(session_dir, 1, resume_edit=True)
+    _git(editor, "checkout", "--", "src/a.py")
+    assert auto_rounds.edit_resume_blocker(session_dir) is None
+
+    (repo / "src" / "a.py").write_text("x = 4\n")
+    _git(repo, "commit", "-q", "-am", "developer moved on")
+    assert "checkout moved" in auto_rounds.edit_resume_blocker(session_dir)
+    _git(repo, "reset", "-q", "--hard", "HEAD~1")
+
+    for comment in auto_rounds.open_findings(session_dir):
+        store.resolve_comment(session_dir, comment.id, "Dev")
+    assert "no unresolved findings" in auto_rounds.edit_resume_blocker(session_dir)
+    assert auto_rounds.read_loop(session_dir)["status"] == "failed"
+
+
+def test_session_page_offers_the_editor_rerun(session_dir: Path, repo: Path, fake: FakeAgents, monkeypatch):
+    _fail_first_editor_run(fake, monkeypatch)
+    srv, base, _token = _serve([session_dir.parent])
+    try:
+        code, page = _request(f"{base}/local-1/")
+        assert code == 200 and 'id="rounds-edit-btn"' in page
+        (repo / "src" / "a.py").write_text("x = 4\n")
+        _git(repo, "commit", "-q", "-am", "developer moved on")
+        code, page = _request(f"{base}/local-1/")
+        assert 'id="rounds-edit-btn"' not in page
+        assert "Editor rerun unavailable: your checkout moved" in page
     finally:
         srv.shutdown()

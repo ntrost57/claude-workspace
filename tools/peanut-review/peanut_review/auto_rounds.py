@@ -6,6 +6,8 @@ under the session directory; the driver commits its edits as one commit,
 fast-forwards the developer's checkout to it, and migrates the session.
 Rounds stop when the curator leaves no unresolved findings, when the Editor
 changes nothing, or after the requested number of rounds. Nothing is pushed.
+A round that stopped during its Editor step can be resumed from that step,
+without running its reviewers and curator again.
 
 State lives in `<session>/loop.json`; each round records `head_before` and
 `head_after` so the web UI can show every round's commit as its own diff.
@@ -155,6 +157,33 @@ def open_findings(session_dir: str | Path) -> list:
         if not c.deleted and not c.resolved and c.reply_to is None
         and c.category != CommentCategory.APPROVE.value
     ]
+
+
+def _edit_resume_blocker(session_dir: Path, rounds: list) -> str | None:
+    """Why the last round's Editor step cannot run again on its findings, or None."""
+    if not rounds or rounds[-1].get("status") != "editing":
+        return "the last round did not stop during its Editor step"
+    session = load_session(session_dir)
+    head = resolve_git_ref(repo_path(session), "HEAD")
+    if head != rounds[-1].get("head_before") or head != session.current_head:
+        return "your checkout moved since that round's review; run new rounds instead"
+    if not open_findings(session_dir):
+        return "that round has no unresolved findings left"
+    worktree = session_dir / EDITOR_WORKTREE
+    if (worktree / ".git").exists() and _status_without_cursor(worktree):
+        return (f"the Editor checkout {worktree} has uncommitted edits from its last run; "
+                "discard them there first")
+    return None
+
+
+def edit_resume_blocker(session_dir: str | Path) -> str | None:
+    """Why the dashboard cannot rerun only the Editor now, or None when it can."""
+    status = loop_status(session_dir)
+    if not status:
+        return "no automatic rounds have run for this session"
+    if status["running"]:
+        return "automatic rounds are already running for this session"
+    return _edit_resume_blocker(Path(session_dir), status.get("rounds") or [])
 
 
 def _check_runnable(session) -> tuple[list, object]:
@@ -313,8 +342,14 @@ def _migrate(session_dir: Path, new_head: str) -> None:
         save_session(session_dir, session)
 
 
-def run(session_dir: str | Path, max_rounds: int, *, poll: float = 5.0) -> dict:
-    """Drive the rounds in the foreground; returns the final loop state."""
+def run(session_dir: str | Path, max_rounds: int, *, poll: float = 5.0,
+        resume_edit: bool = False) -> dict:
+    """Drive the rounds in the foreground; returns the final loop state.
+
+    With `resume_edit`, the first round is the last recorded one, rerun from its
+    Editor step on the findings its reviewers and curator left; it counts
+    towards `max_rounds`.
+    """
     sdir = Path(session_dir).resolve()
     if not 1 <= max_rounds <= MAX_ROUNDS:
         raise ValueError(f"rounds must be between 1 and {MAX_ROUNDS}")
@@ -340,8 +375,16 @@ def run(session_dir: str | Path, max_rounds: int, *, poll: float = 5.0) -> dict:
             except FileNotFoundError:
                 pass
         state["rounds"] = list((existing or {}).get("rounds", []))
+        if resume_edit:
+            blocker = _edit_resume_blocker(sdir, state["rounds"])
+            if blocker:
+                if spawned_for_us:
+                    _write_loop(sdir, {**existing, "status": "failed", "token": None,
+                                       "reason": blocker, "finished_at": _now()})
+                raise ValueError(f"cannot rerun the Editor: {blocker}")
         _write_loop(sdir, state)
-    first = max((r.get("number", 0) for r in state["rounds"]), default=0) + 1
+    resumed = state["rounds"][-1] if resume_edit else None
+    first = max((r.get("number", 0) for r in state["rounds"]), default=0) + (0 if resume_edit else 1)
     expected_head = None
 
     def update_round(record: dict, **changes) -> None:
@@ -355,45 +398,53 @@ def run(session_dir: str | Path, max_rounds: int, *, poll: float = 5.0) -> dict:
             session = load_session(sdir)
             reviewers, editor = _check_runnable(session)
             head_before = resolve_git_ref(repo, "HEAD")
-            if expected_head and head_before != expected_head:
-                state.update(status="blocked", reason=(
-                    f"your checkout moved to {head_before[:12]} after round {number - 1}; "
-                    "start new rounds when it is where you want them"))
-                break
-            if head_before != session.current_head:
-                _migrate(sdir, head_before)
-            record = {"number": number, "status": "reviewing", "head_before": head_before,
-                      "head_after": None, "started_at": _now(), "failed_reviewers": [],
-                      "open_findings": None}
-            state["rounds"].append(record)
-            _write_loop(sdir, state)
+            if resumed is not None and number == resumed["number"]:
+                record = resumed
+                if head_before != record["head_before"]:
+                    raise RuntimeError(f"your checkout moved to {head_before[:12]} before the Editor reran")
+                update_round(record, open_findings=len(open_findings(sdir)), editor_reruns=(
+                    int(record.get("editor_reruns") or 0) + 1))
+                (sdir / "tmp" / editor.name / "round-summary.md").unlink(missing_ok=True)
+            else:
+                if expected_head and head_before != expected_head:
+                    state.update(status="blocked", reason=(
+                        f"your checkout moved to {head_before[:12]} after round {number - 1}; "
+                        "start new rounds when it is where you want them"))
+                    break
+                if head_before != session.current_head:
+                    _migrate(sdir, head_before)
+                record = {"number": number, "status": "reviewing", "head_before": head_before,
+                          "head_after": None, "started_at": _now(), "failed_reviewers": [],
+                          "open_findings": None}
+                state["rounds"].append(record)
+                _write_loop(sdir, state)
 
-            names = [agent.name for agent in reviewers]
-            launch.rerun_agents(sdir, agent_names=names)
-            failed = _wait(sdir, names, timeout, poll)
-            update_round(record, failed_reviewers=failed)
-            if len(failed) == len(names):
-                raise RuntimeError("every reviewer failed; see the agent logs")
+                names = [agent.name for agent in reviewers]
+                launch.rerun_agents(sdir, agent_names=names)
+                failed = _wait(sdir, names, timeout, poll)
+                update_round(record, failed_reviewers=failed)
+                if len(failed) == len(names):
+                    raise RuntimeError("every reviewer failed; see the agent logs")
 
-            _check_stop(sdir)
-            update_round(record, status="curating")
-            curator_name = launch.ensure_curator_agent(sdir)
-            launch.launch_curator(sdir)
-            if _wait(sdir, [curator_name], timeout, poll):
-                raise RuntimeError("the curator failed; see its log")
+                _check_stop(sdir)
+                update_round(record, status="curating")
+                curator_name = launch.ensure_curator_agent(sdir)
+                launch.launch_curator(sdir)
+                if _wait(sdir, [curator_name], timeout, poll):
+                    raise RuntimeError("the curator failed; see its log")
 
-            remaining = open_findings(sdir)
-            update_round(record, open_findings=len(remaining))
-            if not remaining:
-                update_round(record, status="converged", finished_at=_now())
-                reason = "the curator left no unresolved findings"
-                if failed:
-                    reason += f", but these reviewers failed this round: {', '.join(failed)}"
-                state.update(status="converged", reason=reason)
-                break
+                remaining = open_findings(sdir)
+                update_round(record, open_findings=len(remaining))
+                if not remaining:
+                    update_round(record, status="converged", finished_at=_now())
+                    reason = "the curator left no unresolved findings"
+                    if failed:
+                        reason += f", but these reviewers failed this round: {', '.join(failed)}"
+                    state.update(status="converged", reason=reason)
+                    break
 
-            _check_stop(sdir)
-            update_round(record, status="editing")
+                _check_stop(sdir)
+                update_round(record, status="editing")
             worktree = _prepare_editor_worktree(sdir, repo, head_before)
             scratch = sdir / "tmp" / editor.name
             scratch.mkdir(parents=True, exist_ok=True)
@@ -453,7 +504,7 @@ def run(session_dir: str | Path, max_rounds: int, *, poll: float = 5.0) -> dict:
     return state
 
 
-def spawn_driver(session_dir: str | Path, max_rounds: int) -> int:
+def spawn_driver(session_dir: str | Path, max_rounds: int, *, resume_edit: bool = False) -> int:
     """Start `auto-rounds` detached from the web server; return its pid."""
     sdir = Path(session_dir).resolve()
     if not 1 <= max_rounds <= MAX_ROUNDS:
@@ -463,6 +514,10 @@ def spawn_driver(session_dir: str | Path, max_rounds: int) -> int:
         existing = loop_status(sdir)
         if existing and existing["running"]:
             raise ValueError("automatic rounds are already running for this session")
+        if resume_edit:
+            blocker = _edit_resume_blocker(sdir, (existing or {}).get("rounds") or [])
+            if blocker:
+                raise ValueError(f"cannot rerun the Editor: {blocker}")
         (sdir / "log").mkdir(exist_ok=True)
         try:
             (sdir / STOP_FILE).unlink()
@@ -478,7 +533,8 @@ def spawn_driver(session_dir: str | Path, max_rounds: int) -> int:
         try:
             with open(sdir / "log" / LOG_NAME, "a") as log:
                 proc = subprocess.Popen(
-                    [str(PR_BIN), "--session", str(sdir), "auto-rounds", "--rounds", str(max_rounds)],
+                    [str(PR_BIN), "--session", str(sdir), "auto-rounds", "--rounds", str(max_rounds),
+                     *(["--resume-edit"] if resume_edit else [])],
                     stdout=log, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
                     cwd=str(sdir), start_new_session=True, env=env,
                 )

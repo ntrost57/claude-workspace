@@ -1445,7 +1445,7 @@ def cmd_auto_rounds(args: argparse.Namespace) -> int:
         return 1
     signal.signal(signal.SIGTERM, auto_rounds.stop_on_signal(session_dir))
     try:
-        state = auto_rounds.run(session_dir, args.rounds)
+        state = auto_rounds.run(session_dir, args.rounds, resume_edit=args.resume_edit)
     except (ValueError, RuntimeError, TimeoutError, OSError, subprocess.SubprocessError) as e:
         print(f"Error: {e}", file=sys.stderr)
         return 1
@@ -2048,6 +2048,9 @@ def build_parser() -> argparse.ArgumentParser:
                     help="Maximum review/edit rounds (1-10); required unless --status")
     sp.add_argument("--status", action="store_true",
                     help="Print the recorded round state instead of running")
+    sp.add_argument("--resume-edit", action="store_true",
+                    help="Rerun the last round from its Editor step on the findings its reviewers "
+                         "and curator left (that round counts towards --rounds)")
 
     sp = sub.add_parser("recover-completion", help="Recover a signaled reviewer after supervisor loss")
     sp.add_argument("--agent", required=True, help="Reviewer with missing terminal bookkeeping")

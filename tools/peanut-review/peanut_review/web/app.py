@@ -76,6 +76,18 @@ def _session_revision(session_dir: Path, *, workspace_head: str = "") -> str:
     return _paths_revision(paths, extra=f"{workspace_head}|{loop_state}")
 
 
+def _page_loop(session_dir: Path) -> dict | None:
+    """Loop state for the session page, with why the Editor cannot rerun after an Editor-step stop."""
+    loop = auto_rounds.loop_status(session_dir)
+    rounds = (loop or {}).get("rounds") or []
+    if loop and not loop["running"] and rounds and rounds[-1].get("status") == "editing":
+        try:
+            loop["editor_resume_blocker"] = auto_rounds.edit_resume_blocker(session_dir)
+        except (OSError, RuntimeError, ValueError) as exc:
+            loop["editor_resume_blocker"] = str(exc)
+    return loop
+
+
 def _session_updated_at(session_dir: Path) -> tuple[int, str]:
     """Return the latest persisted UI-visible session activity time."""
     paths = [session_dir / "session.json"]
@@ -648,7 +660,7 @@ class _Handler(BaseHTTPRequestHandler):
                 agent_runtime=agent_runtime,
                 poll_etags=poll_etags,
                 action_token=self.queue_token,
-                loop=auto_rounds.loop_status(session_dir),
+                loop=_page_loop(session_dir),
                 active_round=active_round,
             )
             self._html(200, html_out)
@@ -1338,8 +1350,12 @@ class _Handler(BaseHTTPRequestHandler):
     def _post_loop_start(self, session_dir: Path, data: dict) -> None:
         if not self._writer_action("Reload the session page before starting rounds"):
             return
+        resume = data.get("resume")
+        if resume not in (None, "edit"):
+            return self._error(400, 'resume must be "edit" when given')
         try:
-            auto_rounds.spawn_driver(session_dir, self._rounds(data.get("rounds")))
+            auto_rounds.spawn_driver(session_dir, self._rounds(data.get("rounds")),
+                                     resume_edit=resume == "edit")
         except (ValueError, RuntimeError, OSError) as exc:
             return self._error(409, str(exc))
         self._json(202, {"loop": auto_rounds.loop_status(session_dir)})
