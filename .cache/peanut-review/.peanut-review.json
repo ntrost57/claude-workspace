@@ -60,6 +60,12 @@
       "reasoningEffort": "xhigh",
       "runner": "codex",
       "role": "curator"
+    },
+    {
+      "name": "Editor",
+      "model": "claude-opus-5-5-xhigh",
+      "runner": "cursor",
+      "role": "editor"
     }
   ]
 }
