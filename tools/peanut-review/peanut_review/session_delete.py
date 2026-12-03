@@ -14,8 +14,9 @@ from datetime import datetime
 from pathlib import Path
 
 from . import store
+from .auto_rounds import EDITOR_WORKTREE
 from .cleanup import inspect_cleanup
-from .session import load_session, review_git_namespace
+from .session import load_session, review_git_namespace, review_repo_path
 
 
 class DeletionBlocked(Exception):
@@ -208,5 +209,20 @@ def delete_session(session_dir: Path, roots: list[Path], *, remove_worktree: boo
                 result["warnings"].append(f"Could not delete {ref}")
             else:
                 result["refs_removed"] += 1
+    _unregister_editor_worktree(target, session, result["warnings"])
     shutil.rmtree(target)
     return result
+
+
+def _unregister_editor_worktree(target: Path, session, warnings: list[str]) -> None:
+    """Drop git's registration of the automatic rounds' Editor checkout inside the session.
+
+    Without it a new session with the same ID cannot add its Editor checkout again.
+    """
+    editor = target / EDITOR_WORKTREE
+    if not (editor / ".git").is_file():
+        return
+    storage = review_repo_path(session)
+    removed = _git(storage, "worktree", "remove", "--force", "--force", str(editor), timeout=600)
+    if removed.returncode:
+        warnings.append(f"Could not unregister the Editor checkout {editor}: {removed.stderr.strip()}")

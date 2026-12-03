@@ -77,6 +77,20 @@ def test_delete_session_only_keeps_worktree_and_drops_retained_refs(root, clone,
     assert refs(clone) == []
 
 
+def test_delete_unregisters_the_editor_checkout_so_the_id_can_be_reused(root, clone, worktree, now):
+    review = make_session(root, worktree)
+    editor = review / "editor-worktree"
+    subprocess.run([*GIT, "-C", str(worktree), "worktree", "add", "-q", "--detach", str(editor)], check=True)
+    (editor / "tracked.txt").write_text("partial edit\n")
+    result = session_delete.delete_session(review, [root], now=now)
+    assert not review.exists() and not result["warnings"]
+    listed = subprocess.run(["git", "-C", str(clone), "worktree", "list", "--porcelain"],
+                            capture_output=True, text=True, check=True).stdout
+    assert str(editor) not in listed and str(worktree) in listed
+    review.mkdir()
+    subprocess.run([*GIT, "-C", str(worktree), "worktree", "add", "-q", "--detach", str(editor)], check=True)
+
+
 def test_delete_with_worktree_requires_confirmed_untracked_files_and_keeps_branch(root, clone, worktree, now):
     review = make_session(root, worktree)
     (worktree / "build.log").write_text("log")
